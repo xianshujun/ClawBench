@@ -10,6 +10,7 @@ import re
 import signal
 import sys
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -676,6 +677,52 @@ def write_summary_json(
 # ---------------------------------------------------------------------------
 
 
+def _install_stop_handlers(
+    loop: asyncio.AbstractEventLoop, on_signal: Callable[[], None]
+) -> list[signal.Signals]:
+    """Route Ctrl+C and SIGTERM to ``on_signal``, whatever the loop supports.
+
+    Windows event loops reject ``add_signal_handler`` with
+    ``NotImplementedError``, so batch would die before a job ever started.
+    Fall back to ``signal.signal`` there and keep the two-stage Ctrl+C
+    handling identical on POSIX.
+
+    Args:
+        loop: The running event loop.
+        on_signal: Callback invoked for each delivered signal.
+
+    Returns:
+        Signals registered on the loop, so the cleanup phase can remove them.
+    """
+    registered: list[signal.Signals] = []
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(signum, on_signal)
+        except (NotImplementedError, RuntimeError):
+            # signal.signal only runs on the main thread; a caller that got
+            # here from a worker thread simply runs without loop handlers.
+            try:
+                signal.signal(signum, lambda *_: on_signal())
+            except ValueError:
+                pass
+        else:
+            registered.append(signum)
+    return registered
+
+
+def _remove_stop_handlers(
+    loop: asyncio.AbstractEventLoop, registered: list[signal.Signals]
+) -> None:
+    """Undo :func:`_install_stop_handlers` before the cleanup phase.
+
+    Args:
+        loop: The running event loop.
+        registered: Signals that were installed on the loop.
+    """
+    for signum in registered:
+        loop.remove_signal_handler(signum)
+
+
 async def async_main(args: argparse.Namespace) -> int:
     global shutdown_event
     shutdown_event = asyncio.Event()
@@ -797,8 +844,7 @@ async def async_main(args: argparse.Namespace) -> int:
                 if not t.done():
                     t.cancel()
 
-    loop.add_signal_handler(signal.SIGINT, on_signal)
-    loop.add_signal_handler(signal.SIGTERM, on_signal)
+    loop_handlers = _install_stop_handlers(loop, on_signal)
 
     throttle = StartupThrottle(args.stagger_delay)
 
@@ -838,8 +884,7 @@ async def async_main(args: argparse.Namespace) -> int:
             j.status = "skipped"
 
     # Restore default signal handling for cleanup phase
-    loop.remove_signal_handler(signal.SIGINT)
-    loop.remove_signal_handler(signal.SIGTERM)
+    _remove_stop_handlers(loop, loop_handlers)
 
     elapsed = time.monotonic() - batch_start
     print_summary(jobs, elapsed, args.max_concurrent, browser_runtime)
